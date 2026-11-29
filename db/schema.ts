@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const household = sqliteTable("household", {
@@ -35,9 +36,10 @@ export const assignments = sqliteTable("assignments", {
   completedByPersonId: integer("completed_by_person_id").references(() => people.id),
   completedByName: text("completed_by_name"),
   supersededByAssignmentId: integer("superseded_by_assignment_id"),
+  discardedAt: text("discarded_at"),
   titleSnapshot: text("title_snapshot").notNull(),
   pointsSnapshot: integer("points_snapshot").notNull(),
-}, (table) => [uniqueIndex("idx_assignments_chore_date").on(table.choreId, table.scheduledDate)]);
+}, (table) => [uniqueIndex("idx_assignments_chore_date").on(table.choreId, table.scheduledDate).where(sql`${table.supersededByAssignmentId} IS NULL AND ${table.discardedAt} IS NULL`)]);
 
 export const personRequests = sqliteTable("person_requests", {
   id: integer("id").primaryKey({ autoIncrement: true }),

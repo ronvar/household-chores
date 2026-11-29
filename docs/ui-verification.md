@@ -4,9 +4,10 @@ Before publishing calendar or chore-row changes:
 
 - Use a read-only snapshot of the current household response, not only invented assignments. Intercept mutations during browser checks; never complete or reassign real chores for testing.
 - Independently calculate weekly completion totals for each person and everyone. Use completion time within the Monday 9am Pacific household week, including older overdue assignments finished during that week. Keep all-time records available in History.
-- Everyone’s week and household progress include current-week assignments plus older assignments completed in the household week, once per assignment. Completed work credits the recorded completer. Verify done count, denominator, effort points, percentage, and undo; unfinished older backlog stays separate and must not affect new-work allocation.
+- Everyone’s week and household progress include current-week assignments plus older assignments completed in the household week, once per assignment. Completed work credits the recorded completer. Verify done count, denominator, effort points, percentage, and undo; unfinished prior-week assignments should be absent from the board.
 - Check boundaries immediately before and after Monday 9am, including daylight-saving transitions, and exclude invalid or missing completion timestamps.
-- Test single-day, multi-day, full-week, early, missed, and overdue carry-over windows. Each card must accurately identify availability and deadline without requiring a window strip.
+- Check that the admin-only Reset week action preserves completed turns, regenerates the remaining schedule, cancels trades on replaced assignments, and stays reset after reload.
+- Test single-day, multi-day, full-week, early, and missed windows. Each card must accurately identify availability and deadline without requiring a window strip.
 - Simple View and mobile cards must not render calendar tracks, day-group headers, or a second bordered wrapper. The explicit desktop Calendar view may show its completion-window timeline.
 - Check emoji center coordinates against the button center in both axes. Hidden hover checkmarks must not occupy a second grid row. Verify hover, touch, disabled, confirming, completed, and undo states.
 - Inspect screenshots of both pending and expanded Completed sections at 320, 393, 430, 768, 1100, and 1440px. Check equal card insets, row alignment, clipped text, navigation overlap, and horizontal overflow.

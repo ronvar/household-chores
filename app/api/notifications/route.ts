@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { householdCalendar } from "../../../lib/chore-schedule";
 
 type Subscription = { endpoint: string; keys: { p256dh: string; auth: string } };
 
@@ -37,7 +38,8 @@ export async function POST(request: Request) {
     .bind(subscription.endpoint, personId, subscription.keys.p256dh, subscription.keys.auth, timezone, new Date().toISOString()).run();
   const upstream = await fetch(`${env.REMINDER_WORKER_URL}/subscription`, { method: "PUT", headers: { Authorization: `Bearer ${env.REMINDER_WORKER_SECRET}`, "Content-Type": "application/json" }, body: JSON.stringify({ personId, subscription, timezone }) });
   if (!upstream.ok) return Response.json({ error: "Could not activate reminders." }, { status: 502 });
-  const assignments = await env.DB.prepare("SELECT id, person_id, due_date FROM assignments WHERE completed_at IS NULL ORDER BY id").all<{ id: number; person_id: number; due_date: string }>();
+  const { today } = householdCalendar();
+  const assignments = await env.DB.prepare("SELECT id, person_id, due_date FROM assignments WHERE completed_at IS NULL AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND due_date >= ? ORDER BY id").bind(today).all<{ id: number; person_id: number; due_date: string }>();
   await fetch(`${env.REMINDER_WORKER_URL}/snapshot`, { method: "POST", headers: { Authorization: `Bearer ${env.REMINDER_WORKER_SECRET}`, "Content-Type": "application/json" }, body: JSON.stringify({ assignments: assignments.results.map((assignment) => ({ id: assignment.id, personId: assignment.person_id, dueDate: assignment.due_date })) }) }).catch(console.error);
   return Response.json({ ok: true });
 }
