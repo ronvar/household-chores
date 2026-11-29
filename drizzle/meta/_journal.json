@@ -71,6 +71,13 @@
       "when": 1792211690597,
       "tag": "0009_mean_texas_twister",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795923436740,
+      "tag": "0010_reset_week",
+      "breakpoints": true
     }
   ]
 }

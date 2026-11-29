@@ -8,10 +8,10 @@ A responsive chore-management app for a shared household, with recurring assignm
 - Weekly, biweekly, monthly, every-two-months, and selected-day schedules.
 - Separate completion windows for repeated chores, including deadlines and locked missed turns.
 - Effort-based assignment balancing with preferences and recent chore and trade history.
-- Overdue weekly carry-over without duplicating assignments or discounting new weekly work.
+- Fresh weekly schedules that expire unfinished chores from prior weeks.
 - Confirmed completion, undo, per-person progress, and local-time completion history.
 - Trades that require acceptance, identify specific turns, and reject expired windows.
-- Administrator-managed people, approvals, chore editing, and individual reassignment.
+- Administrator-managed people, approvals, chore editing, individual reassignment, and a weekly reset.
 - Installable Home Screen app with Web Push reminders.
 
 ## Interface
@@ -57,7 +57,7 @@ The reminder Worker also requires `SYNC_SECRET` (matching `REMINDER_WORKER_SECRE
 
 Set secrets through the deployment environment or Worker secret commands, never in tracked files. Create your own D1 databases and replace the placeholder database ID in `reminder-worker/wrangler.jsonc`. The hosting manifest retains the logical `DB` binding but does not contain the original deployment's project ID.
 
-Apply `reminder-worker/schema.sql` to the reminder database before deploying the reminder Worker. Its existing hourly cron sends a turn-start notification to each subscribed device when a chore becomes available, beginning at 9am in that device’s timezone and retrying through 8pm. Each notification names the chore and its household-calendar deadline. Completed, future, and locked turns are excluded. Delivery records prevent repeated turn-start messages without affecting due-day or overdue reminders; failed pushes can retry on a later hourly run.
+Apply `reminder-worker/schema.sql` to the reminder database before deploying the reminder Worker. Its existing hourly cron sends a turn-start notification to each subscribed device when a chore becomes available, beginning at 9am in that device’s timezone and retrying through 8pm. Each notification names the chore and its household-calendar deadline. Completed, future, and locked turns are excluded. Delivery records prevent repeated turn-start messages without affecting due-day reminders; failed pushes can retry on a later hourly run.
 
 ## Authentication and hosting
 
@@ -67,15 +67,15 @@ This repository contains application source only. It does not contain household 
 
 ## Scheduling and progress
 
-The household week begins Monday at 9am in America/Los_Angeles, including daylight-saving changes. Overdue weekly chores stay with their owner; new work is balanced independently of that backlog. Selected-day occurrences have independent completion windows and can belong to different people.
+The household week begins Monday at 9am in America/Los_Angeles, including daylight-saving changes. Unfinished chores from the previous week expire, and a missed selected-day turn does not reserve next week’s matching turn. Selected-day occurrences have independent completion windows and can belong to different people. Ron can use **Household → Reassign chores → Reset week** to replace unfinished assignments with a fresh schedule for the remaining deadlines. Completed assignments stay in the completion record.
 
 Weekly progress includes current-week assignments and older chores completed during that household week, once per assignment. Completion history records the actual completer and displays device-local timestamps. Older records remain in History.
 
 ## Reminders
 
-The reminder Worker checks the live board using the same completion-eligibility rules as the interface. Completed chores, unopened windows, and locked missed turns do not inflate the notification or badge count. Valid overdue carry-over remains eligible. If the board cannot be verified, delivery is skipped instead of using stale counts.
+The reminder Worker checks the live board using the same completion-eligibility rules as the interface. Completed chores, unopened windows, and locked missed turns do not inflate the notification or badge count. If the board cannot be verified, delivery is skipped instead of using stale counts.
 
-Due-day reminders run at 10am, 2pm, and 6pm in each device's timezone; overdue-only reminders run at 6pm. Delivery slots are claimed per subscription to avoid duplicates. Device notification and Focus settings still control presentation.
+Due-day reminders run at 10am, 2pm, and 6pm in each device's timezone. Delivery slots are claimed per subscription to avoid duplicates. Device notification and Focus settings still control presentation.
 
 ## Project structure
 
