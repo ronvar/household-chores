@@ -1,10 +1,11 @@
 import { env } from "cloudflare:workers";
+import { householdContract } from "../../../lib/household-contract";
 import { getAuthenticatedUser } from "../../auth";
 import { calendarAdd as dateAdd, canTradeAssignment, completionStart, completionStatus, householdCalendar, selectedDays } from "../../../lib/chore-schedule";
 
 type Person = { id: number; name: string; active: number; profile_image: string | null };
 type Chore = { id: number; title: string; emoji: string; points: number; frequency: string; days: string; active: number };
-type Assignment = { id: number; chore_id: number; person_id: number; scheduled_date: string; due_date: string; available_date?: string | null; frequency_snapshot?: string | null; days_snapshot?: string | null; completed_at: string | null; title_snapshot: string; points_snapshot: number; person_name?: string; emoji?: string };
+type Assignment = { id: number; chore_id: number; person_id: number; scheduled_date: string; due_date: string; available_date?: string | null; frequency_snapshot?: string | null; days_snapshot?: string | null; recovery_of_assignment_id?: number | null; completed_at: string | null; title_snapshot: string; points_snapshot: number; person_name?: string; emoji?: string };
 type Preference = { person_id: number; chore_id: number; strength: number };
 type PersonRequest = { id: number; name: string; status: string; person_id: number | null };
 type TradeSignal = { requester_id: number; recipient_id: number; offered_chore_id: number; requested_chore_id: number };
@@ -131,15 +132,15 @@ async function generate(database: D1Database, { today, weekStart: start }: Retur
   const now = new Date().toISOString();
   const statements: D1PreparedStatement[] = [];
   const assignments = (assignmentsResult.results as Assignment[]).filter((item) => {
-    if (item.completed_at || !resetBy || !current(item)) return true;
+    if (!resetBy || !current(item) || item.completed_at || item.due_date < today || item.recovery_of_assignment_id) return true;
     statements.push(database.prepare("UPDATE assignments SET discarded_at = ? WHERE id = ? AND completed_at IS NULL AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL").bind(now, item.id));
     return false;
   });
-  const completedSlots = new Set(assignments.filter((item) => current(item) && item.completed_at).map((item) => `${item.chore_id}:${item.scheduled_date}`));
+  const scheduledAssignments = assignments.filter((item) => !item.recovery_of_assignment_id);
+  const scheduledSlots = new Set(scheduledAssignments.filter(current).map((item) => `${item.chore_id}:${item.scheduled_date}`));
 
   const preferences = preferenceMap(preferencesResult.results as Preference[]);
   const tradeAffinity = tradeAffinityMap(tradesResult.results as TradeSignal[]);
-  const existingThisWeek = new Set(assignments.filter((item) => item.scheduled_date >= start && item.scheduled_date <= end).map((item) => item.chore_id));
   const weeklyLoad = new Map(people.map((person) => [person.id, 0]));
   for (const item of assignments) {
     if (!weeklyLoad.has(item.person_id)) continue;
@@ -148,7 +149,10 @@ async function generate(database: D1Database, { today, weekStart: start }: Retur
   const pending: { chore: Chore; scheduled: string; due: string }[] = [];
   const weeksSinceAnchor = Math.floor((Date.parse(`${start}T12:00:00Z`) - Date.parse("2026-09-14T12:00:00Z")) / 604800000);
   for (const chore of chores) {
-    if (!resetBy && existingThisWeek.has(chore.id)) continue;
+    // Keep previously published turns when the frequency changes midweek.
+    if (!resetBy && scheduledAssignments.some((item) => current(item) && item.chore_id === chore.id &&
+      item.frequency_snapshot && (item.frequency_snapshot !== chore.frequency ||
+        (chore.frequency === "days" && item.days_snapshot !== null && item.days_snapshot !== undefined && item.days_snapshot !== chore.days)))) continue;
     if (chore.frequency === "biweekly" && Math.abs(weeksSinceAnchor % 2) !== 0) continue;
     const monthStart = `${start.slice(0, 8)}01`;
     const followingMonth = new Date(`${monthStart}T12:00:00Z`);
@@ -167,18 +171,18 @@ async function generate(database: D1Database, { today, weekStart: start }: Retur
       pending.push({ chore, scheduled: monthlyDate, due: monthlyDate });
     } else pending.push({ chore, scheduled: start, due: end });
   }
-  const remaining = pending.filter((item) => people.length && item.due >= today && !completedSlots.has(`${item.chore.id}:${item.scheduled}`));
+  const remaining = pending.filter((item) => people.length && item.due >= today && !scheduledSlots.has(`${item.chore.id}:${item.scheduled}`));
   remaining.sort((left, right) => right.chore.points - left.chore.points || left.scheduled.localeCompare(right.scheduled));
   const targetLoad = ([...weeklyLoad.values()].reduce((total, points) => total + points, 0) + remaining.reduce((total, item) => total + item.chore.points, 0)) / Math.max(1, people.length);
   const firstInsert = statements.length;
   for (const item of remaining) {
-    const recentOwners = assignments.filter((assignment) => assignment.chore_id === item.chore.id).slice(0, 4).map((assignment) => assignment.person_id);
+    const recentOwners = scheduledAssignments.filter((assignment) => assignment.chore_id === item.chore.id).slice(0, 4).map((assignment) => assignment.person_id);
     const selected = chooseAssignee(people, item.chore.id, item.chore.points, weeklyLoad, targetLoad, recentOwners, preferences, tradeAffinity);
     weeklyLoad.set(selected.id, (weeklyLoad.get(selected.id) ?? 0) + item.chore.points);
-    const previousDue = assignments.filter((assignment) => assignment.chore_id === item.chore.id && assignment.due_date < item.due).map((assignment) => assignment.due_date).sort().at(-1);
+    const previousDue = scheduledAssignments.filter((assignment) => assignment.chore_id === item.chore.id && assignment.due_date < item.due).map((assignment) => assignment.due_date).sort().at(-1);
     const configuredStart = item.chore.frequency === "days" ? completionStart(item.due, item.chore.days) : item.scheduled;
     const availableDate = item.chore.frequency === "days" && previousDue ? [configuredStart, dateAdd(previousDue, 1)].sort().at(-1)! : configuredStart;
-    assignments.unshift({ id: 0, chore_id: item.chore.id, person_id: selected.id, scheduled_date: item.scheduled, due_date: item.due, available_date: availableDate, frequency_snapshot: item.chore.frequency, days_snapshot: item.chore.days, completed_at: null, title_snapshot: item.chore.title, points_snapshot: item.chore.points });
+    scheduledAssignments.unshift({ id: 0, chore_id: item.chore.id, person_id: selected.id, scheduled_date: item.scheduled, due_date: item.due, available_date: availableDate, frequency_snapshot: item.chore.frequency, days_snapshot: item.chore.days, completed_at: null, title_snapshot: item.chore.title, points_snapshot: item.chore.points });
     statements.push(database.prepare("INSERT OR IGNORE INTO assignments (chore_id, person_id, scheduled_date, due_date, available_date, frequency_snapshot, days_snapshot, title_snapshot, points_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(item.chore.id, selected.id, item.scheduled, item.due, availableDate, item.chore.frequency, item.chore.days, item.chore.title, item.chore.points));
   }
   const insertEnd = statements.length;
@@ -189,7 +193,7 @@ async function generate(database: D1Database, { today, weekStart: start }: Retur
       WHERE a.id IN (offered_assignment_id, requested_assignment_id)
         AND (a.due_date < ? OR a.discarded_at IS NOT NULL OR a.superseded_by_assignment_id IS NOT NULL)
     )
-  `).bind(now, start));
+  `).bind(now, today));
   if (resetBy) statements.push(event(database, resetBy, `${resetBy} reset chores for the week of ${start}`));
   const results = await database.batch(statements);
   const created = results.slice(firstInsert, insertEnd).reduce((count, result) => count + (result.meta.changes ?? 0), 0);
@@ -197,13 +201,15 @@ async function generate(database: D1Database, { today, weekStart: start }: Retur
   return created;
 }
 
-function assignmentWindows(assignments: Assignment[], chores: Chore[]) {
+function assignmentWindows<T extends Assignment>(assignments: T[], chores: Chore[]) {
   return assignments.map((assignment) => {
     const chore = chores.find((candidate) => candidate.id === assignment.chore_id);
     const frequency = assignment.frequency_snapshot ?? chore?.frequency;
     const days = assignment.days_snapshot ?? chore?.days ?? "";
     const repeated = frequency === "days" && assignment.scheduled_date === assignment.due_date;
-    const previousDue = assignments.filter((candidate) => candidate.chore_id === assignment.chore_id && candidate.due_date < assignment.due_date).map((candidate) => candidate.due_date).sort().at(-1);
+    const previousDue = !assignment.available_date && repeated
+      ? assignments.filter((candidate) => !candidate.recovery_of_assignment_id && candidate.chore_id === assignment.chore_id && candidate.due_date < assignment.due_date).map((candidate) => candidate.due_date).sort().at(-1)
+      : undefined;
     const configuredStart = repeated ? completionStart(assignment.due_date, days) : assignment.scheduled_date;
     const availableDate = assignment.available_date ?? (repeated && previousDue ? [configuredStart, dateAdd(previousDue, 1)].sort().at(-1)! : configuredStart);
     const earlierSchedule = !!chore && (assignment.frequency_snapshot ? assignment.frequency_snapshot !== chore.frequency || (frequency === "days" && selectedDays(days).join(",") !== selectedDays(chore.days).join(",")) : chore.frequency === "days" && !selectedDays(chore.days).includes(new Date(`${assignment.due_date}T12:00:00Z`).getUTCDay()));
@@ -214,19 +220,28 @@ function assignmentWindows(assignments: Assignment[], chores: Chore[]) {
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
-    const today = url.searchParams.get("today");
-    if (!validDate(today) || Math.abs(Date.parse(`${today}T12:00:00Z`) - Date.now()) > 172800000) return bad("A valid local date is required.");
+    const requestedDate = url.searchParams.get("today");
+    if (requestedDate !== null && (!validDate(requestedDate) || Math.abs(Date.parse(`${requestedDate}T12:00:00Z`) - Date.now()) > 172800000)) return bad("A valid local date is required.");
+    const calendar = householdCalendar();
+    const { today, weekStart } = calendar;
+    const remindersOnly = url.searchParams.get("view") === "reminders";
+    if (remindersOnly && (!env.REMINDER_WORKER_SECRET || request.headers.get("Authorization") !== `Bearer ${env.REMINDER_WORKER_SECRET}`)) return bad("Unauthorized.", 401);
     const database = db();
     await initialize(database);
-    const calendar = householdCalendar();
-    const { weekStart } = calendar;
     const generated = await generate(database, calendar);
+    if (remindersOnly) {
+      const [assignments, chores] = await database.batch([
+        database.prepare("SELECT * FROM assignments WHERE completed_at IS NULL AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND due_date >= ?").bind(today),
+        database.prepare("SELECT * FROM chores"),
+      ]);
+      return Response.json({ today, weekStart, assignments: assignmentWindows(assignments.results as Assignment[], chores.results as Chore[]) });
+    }
     const isRonApprover = await ronCanApprove();
     const requestId = Number(url.searchParams.get("requestId"));
     const [people, chores, assignments, events, pending, preferences, trades] = await database.batch([
       database.prepare("SELECT * FROM people ORDER BY active DESC, id"),
       database.prepare("SELECT * FROM chores ORDER BY active DESC, id"),
-      database.prepare("SELECT a.*, p.name AS person_name, c.emoji, c.frequency FROM assignments a JOIN people p ON p.id = a.person_id JOIN chores c ON c.id = a.chore_id WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND (a.completed_at IS NOT NULL OR a.due_date >= ?) ORDER BY a.scheduled_date DESC, a.id DESC").bind(weekStart),
+      database.prepare("SELECT a.*, p.name AS person_name, c.emoji, c.frequency, r.person_id AS recovered_by_person_id FROM assignments a JOIN people p ON p.id = a.person_id JOIN chores c ON c.id = a.chore_id LEFT JOIN assignments r ON r.recovery_of_assignment_id = a.id AND r.discarded_at IS NULL WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND (a.completed_at IS NOT NULL OR a.due_date >= ?) ORDER BY a.scheduled_date DESC, a.id DESC").bind(dateAdd(weekStart, -28)),
       database.prepare("SELECT * FROM board_events ORDER BY created_at DESC, id DESC LIMIT 200"),
       database.prepare(isRonApprover ? "SELECT * FROM person_requests WHERE status = 'pending' ORDER BY created_at, id" : "SELECT * FROM person_requests WHERE 1 = 0"),
       database.prepare("SELECT person_id, chore_id, strength, updated_at FROM chore_preferences"),
@@ -235,7 +250,22 @@ export async function GET(request: Request) {
     const myRequest = Number.isInteger(requestId) && requestId > 0 ? await database.prepare("SELECT id, name, status, person_id FROM person_requests WHERE id = ?").bind(requestId).first<PersonRequest>() : null;
 
     if (generated) await syncReminders(assignments.results as Assignment[]).catch(console.error);
-    return Response.json({ today, weekStart, people: people.results, chores: chores.results, assignments: assignmentWindows(assignments.results as Assignment[], chores.results as Chore[]), events: events.results, pendingRequests: pending.results, preferences: preferences.results, trades: trades.results, myRequest, isRonApprover, approvalConfigured: !!env.RON_APPROVER_EMAIL });
+    const windows = assignmentWindows(assignments.results as (Assignment & { recovered_by_person_id: number | null })[], chores.results as Chore[]);
+    const board = {
+      today, weekStart, people: people.results, chores: chores.results,
+      assignments: windows.map((assignment) => {
+        const status = completionStatus(assignment, today, weekStart);
+        return {
+          ...assignment, status,
+          can_cover: status === "missed" && !assignment.recovery_of_assignment_id && !assignment.recovered_by_person_id &&
+            assignment.due_date < today && assignment.due_date >= dateAdd(today, -7),
+        };
+      }),
+      events: events.results, pendingRequests: pending.results, preferences: preferences.results, trades: trades.results,
+      myRequest, isRonApprover, approvalConfigured: !!env.RON_APPROVER_EMAIL,
+    };
+    householdContract.HouseholdBoard.parse(board);
+    return Response.json(board);
   } catch (error) {
     console.error(error);
     return Response.json({ error: "Household data could not be loaded. Please try again." }, { status: 500 });
@@ -290,12 +320,41 @@ export async function POST(request: Request) {
       const calendar = householdCalendar();
       if (body.weekStart !== calendar.weekStart) return bad("The household week changed. Refresh the board before resetting.", 409);
       await generate(database, calendar, actor.name);
+    } else if (body.action === "coverMissed") {
+      if (!householdContract.AssignmentMutation.safeParse(body).success || id < 1) return bad("Choose a missed chore.");
+      const { today } = householdCalendar();
+      const now = new Date().toISOString();
+      const [inserted] = await database.batch([
+        database.prepare(`
+          INSERT INTO assignments (chore_id, person_id, scheduled_date, due_date, available_date, completed_at,
+            completed_by_person_id, completed_by_name, title_snapshot, points_snapshot, recovery_of_assignment_id)
+          SELECT a.chore_id, ?, ?, ?, ?, ?, ?, ?, a.title_snapshot, a.points_snapshot, a.id
+          FROM assignments a
+          WHERE a.id = ? AND a.completed_at IS NULL AND a.discarded_at IS NULL
+            AND a.superseded_by_assignment_id IS NULL AND a.recovery_of_assignment_id IS NULL
+            AND a.due_date >= ? AND a.due_date < ?
+            AND EXISTS (SELECT 1 FROM people WHERE id = ? AND active = 1)
+          ON CONFLICT(recovery_of_assignment_id)
+            WHERE recovery_of_assignment_id IS NOT NULL AND discarded_at IS NULL DO NOTHING
+        `).bind(actor.id, today, today, today, now, actor.id, actor.name, id, dateAdd(today, -7), today, actor.id),
+        database.prepare(`
+          INSERT INTO board_events (actor_name, message, created_at)
+          SELECT ?, ? || ' covered ' || title_snapshot || ' (originally due ' || due_date || ')', ?
+          FROM assignments WHERE id = ? AND changes() > 0
+        `).bind(actor.name, actor.name, now, id),
+      ]);
+      if (!inserted.meta.changes) {
+        const prior = await database.prepare("SELECT person_id FROM assignments WHERE recovery_of_assignment_id = ? AND discarded_at IS NULL").bind(id).first<{ person_id: number }>();
+        if (prior?.person_id !== actor.id) return bad("That turn is already covered or outside the seven-day catch-up window.", 409);
+      }
     } else if (body.action === "reassignAssignment") {
       if (!isRonApprover || actor.id !== 1) return bad("Only Ron can reassign individual chores.", 403);
       const personId = Number(body.personId);
       if (!Number.isInteger(id) || id < 1 || !Number.isInteger(personId) || personId < 1 || typeof body.reopen !== "boolean") return bad("Choose a chore and an active person.");
-      const assignment = await database.prepare("SELECT a.title_snapshot, a.person_id, a.completed_at, a.due_date, p.name AS person_name FROM assignments a JOIN people p ON p.id = a.person_id WHERE a.id = ? AND a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL").bind(id).first<{ title_snapshot: string; person_id: number; completed_at: string | null; due_date: string; person_name: string }>();
+      const assignment = await database.prepare("SELECT a.title_snapshot, a.person_id, a.completed_at, a.due_date, a.recovery_of_assignment_id, p.name AS person_name FROM assignments a JOIN people p ON p.id = a.person_id WHERE a.id = ? AND a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL").bind(id).first<{ title_snapshot: string; person_id: number; completed_at: string | null; due_date: string; recovery_of_assignment_id: number | null; person_name: string }>();
       if (!assignment) return bad("Chore not found.", 404);
+      const { today } = householdCalendar();
+      if (assignment.recovery_of_assignment_id || (assignment.due_date < today && (!assignment.completed_at || body.reopen))) return bad("Closed turns keep their original record. Record catch-up work from Missed.", 409);
       if (body.expectedPersonId !== assignment.person_id || body.expectedCompletedAt !== assignment.completed_at) return bad("This chore changed while you were editing it. Close and reopen this form.", 409);
       const person = await database.prepare("SELECT id, name FROM people WHERE id = ? AND active = 1").bind(personId).first<Person>();
       if (!person) return bad("Choose an active person.");
@@ -315,7 +374,7 @@ export async function POST(request: Request) {
       if (assignment.person_id !== actor.id) return bad("Only the assigned person can update this chore.", 403);
       if (!!assignment.completed_at === (body.action === "complete")) return Response.json({ ok: true });
       if (body.action === "complete") {
-        const previous = await database.prepare("SELECT MAX(due_date) AS due_date FROM assignments WHERE superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND chore_id = ? AND due_date < ?").bind(assignment.chore_id, assignment.due_date).first<{ due_date: string | null }>();
+        const previous = await database.prepare("SELECT MAX(due_date) AS due_date FROM assignments WHERE superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND recovery_of_assignment_id IS NULL AND chore_id = ? AND due_date < ?").bind(assignment.chore_id, assignment.due_date).first<{ due_date: string | null }>();
         const window = assignmentWindows(previous?.due_date ? [assignment, { ...assignment, id: -1, due_date: previous.due_date }] : [assignment], [{ id: assignment.chore_id, frequency: assignment.frequency, days: assignment.days } as Chore])[0];
         const { today, weekStart } = householdCalendar();
         const status = completionStatus(window, today, weekStart);
@@ -324,8 +383,11 @@ export async function POST(request: Request) {
       }
       const completing = body.action === "complete";
       const [update] = await database.batch([
-        database.prepare("UPDATE assignments SET completed_at = ?, completed_by_person_id = ?, completed_by_name = ? WHERE id = ? AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND person_id = ? AND completed_at IS ?")
-          .bind(completing ? new Date().toISOString() : null, completing ? actor.id : null, completing ? actor.name : null, id, actor.id, assignment.completed_at),
+        assignment.recovery_of_assignment_id
+          ? database.prepare("UPDATE assignments SET discarded_at = ? WHERE id = ? AND discarded_at IS NULL AND person_id = ? AND completed_at IS ?")
+            .bind(new Date().toISOString(), id, actor.id, assignment.completed_at)
+          : database.prepare("UPDATE assignments SET completed_at = ?, completed_by_person_id = ?, completed_by_name = ? WHERE id = ? AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND person_id = ? AND completed_at IS ?")
+            .bind(completing ? new Date().toISOString() : null, completing ? actor.id : null, completing ? actor.name : null, id, actor.id, assignment.completed_at),
         database.prepare("INSERT INTO board_events (actor_name, message, created_at) SELECT ?, ?, ? WHERE changes() > 0")
           .bind(actor.name, `${actor.name} ${completing ? "completed" : "reopened"} ${assignment.title_snapshot}`, new Date().toISOString()),
       ]);
@@ -430,7 +492,7 @@ export async function POST(request: Request) {
       }
     } else if (["reassignUnfinished", "reassignAll", "reassignEntireWeek", "reassignEntireWeekEvenly"].includes(String(body.action))) {
       if (!isRonApprover || actor.id !== 1) return bad("Only Ron can force a reassignment.", 403);
-      if (body.action === "reassignUnfinished") await redistribute(database, "Ron requested an overdue-chore rebalance", { overdueOnly: true });
+      if (body.action === "reassignUnfinished") return bad("Missed turns stay with their original owner. Use Missed to record catch-up work.", 409);
       else if (body.action === "reassignAll") await redistribute(database, "Ron requested a full open-chore rebalance");
       else await redistribute(database, body.action === "reassignEntireWeekEvenly" ? "Ron requested a full-week rebalance without preferences" : "Ron requested a full-week rebalance", { includeCompleted: true, ignorePreferences: body.action === "reassignEntireWeekEvenly" });
     } else if (body.action === "savePerson") {
@@ -462,7 +524,7 @@ export async function POST(request: Request) {
         const changes = [prior.title !== title ? `${prior.title} → ${title}` : "", prior.emoji !== emoji ? `${prior.emoji} → ${emoji}` : "", prior.points !== points ? `${prior.points}pt → ${points}pt` : "", prior.frequency !== frequency || prior.days !== days ? `${scheduleLabel(prior.frequency, prior.days)} → ${scheduleLabel(frequency, days)}` : ""].filter(Boolean).join(", ");
         if (changes) await database.batch([
           database.prepare("UPDATE chores SET title = ?, emoji = ?, points = ?, frequency = ?, days = ? WHERE id = ?").bind(title, emoji, points, frequency, days, id),
-          database.prepare("UPDATE assignments SET title_snapshot = ?, points_snapshot = ? WHERE chore_id = ? AND completed_at IS NULL").bind(title, points, id),
+          database.prepare("UPDATE assignments SET title_snapshot = ?, points_snapshot = ? WHERE chore_id = ? AND completed_at IS NULL AND due_date >= ?").bind(title, points, id, householdCalendar().today),
           event(database, actor.name, `${actor.name} changed ${prior.title}: ${changes}`),
         ]);
       } else await database.batch([database.prepare("INSERT INTO chores (title, emoji, points, frequency, days, active) VALUES (?, ?, ?, ?, ?, 1)").bind(title, emoji, points, frequency, days), event(database, actor.name, `${actor.name} added ${emoji} ${title} (${points}pt, ${scheduleLabel(frequency, days)})`)]);
@@ -480,18 +542,20 @@ export async function POST(request: Request) {
   }
 }
 
-async function redistribute(database: D1Database, reason: string, options: { overdueOnly?: boolean; includeCompleted?: boolean; ignorePreferences?: boolean } = {}) {
+async function redistribute(database: D1Database, reason: string, options: { includeCompleted?: boolean; ignorePreferences?: boolean } = {}) {
   const { today, weekStart } = householdCalendar();
   const weekEnd = dateAdd(weekStart, 6);
-  const assignmentQuery = options.includeCompleted
-    ? database.prepare("SELECT a.id, a.chore_id, a.person_id, a.title_snapshot, a.points_snapshot, a.due_date, a.completed_at, p.name AS person_name FROM assignments a JOIN people p ON p.id = a.person_id WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND a.scheduled_date BETWEEN ? AND ? ORDER BY a.points_snapshot DESC, a.due_date, a.id").bind(weekStart, weekEnd)
-    : options.overdueOnly
-      ? database.prepare("SELECT a.id, a.chore_id, a.person_id, a.title_snapshot, a.points_snapshot, a.due_date, a.completed_at, p.name AS person_name FROM assignments a JOIN people p ON p.id = a.person_id WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND a.completed_at IS NULL AND a.due_date >= ? AND a.due_date < ? ORDER BY a.points_snapshot DESC, a.due_date, a.id").bind(weekStart, today)
-      : database.prepare("SELECT a.id, a.chore_id, a.person_id, a.title_snapshot, a.points_snapshot, a.due_date, a.completed_at, p.name AS person_name FROM assignments a JOIN people p ON p.id = a.person_id WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND a.completed_at IS NULL AND a.due_date >= ? ORDER BY a.points_snapshot DESC, a.due_date, a.id").bind(weekStart);
+  const assignmentQuery = database.prepare(`
+    SELECT a.id, a.chore_id, a.person_id, a.title_snapshot, a.points_snapshot, a.due_date, a.completed_at, p.name AS person_name
+    FROM assignments a JOIN people p ON p.id = a.person_id
+    WHERE a.superseded_by_assignment_id IS NULL AND a.discarded_at IS NULL AND a.recovery_of_assignment_id IS NULL
+      AND ((a.completed_at IS NULL AND a.due_date >= ?) OR (? = 1 AND a.completed_at IS NOT NULL AND a.scheduled_date BETWEEN ? AND ?))
+    ORDER BY a.points_snapshot DESC, a.due_date, a.id
+  `).bind(today, options.includeCompleted ? 1 : 0, weekStart, weekEnd);
   const [peopleResult, openResult, completedResult, preferencesResult, tradesResult, assignmentsResult] = await database.batch([
     database.prepare("SELECT * FROM people WHERE active = 1 ORDER BY id"),
     assignmentQuery,
-    database.prepare("SELECT chore_id, person_id, points_snapshot, completed_at FROM assignments WHERE completed_at IS NOT NULL ORDER BY completed_at DESC, id DESC"),
+    database.prepare("SELECT chore_id, person_id, points_snapshot, completed_at FROM assignments WHERE completed_at IS NOT NULL AND discarded_at IS NULL AND recovery_of_assignment_id IS NULL ORDER BY completed_at DESC, id DESC"),
     database.prepare("SELECT person_id, chore_id, strength FROM chore_preferences"),
     database.prepare("SELECT t.requester_id, t.recipient_id, offered.chore_id AS offered_chore_id, requested.chore_id AS requested_chore_id FROM trade_requests t JOIN assignments offered ON offered.id = t.offered_assignment_id JOIN assignments requested ON requested.id = t.requested_assignment_id WHERE t.status = 'accepted' ORDER BY t.responded_at DESC LIMIT 100"),
     database.prepare("SELECT id, person_id, scheduled_date, due_date, completed_at, points_snapshot FROM assignments WHERE superseded_by_assignment_id IS NULL AND discarded_at IS NULL"),

@@ -10,16 +10,34 @@ function keyBytes(value: string) {
   return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
 }
 
+type DeliveryStatus = { lastAcceptedAt?: string | null; lastScheduledAcceptedAt?: string | null };
+
+async function saveSubscription(personId: number, subscription: PushSubscription, signal?: AbortSignal): Promise<DeliveryStatus> {
+  const response = await fetch("/api/notifications", {
+    method: "POST", signal, headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ personId, subscription: subscription.toJSON(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+  });
+  if (!response.ok) throw new Error("Could not connect this device’s reminders.");
+  return response.json();
+}
+
 async function subscribeToNotifications(personId: number) {
   const permission = await Notification.requestPermission();
-  if (permission !== "granted") throw new Error("Notifications were not allowed on this device.");
+  if (permission !== "granted") throw new Error("Allow notifications in your device settings, then try again.");
   const registration = await navigator.serviceWorker.ready;
   const keyResponse = await fetch("/api/notifications");
   const { publicKey } = await keyResponse.json() as { publicKey: string | null };
   if (!publicKey) throw new Error("Push reminders are not configured yet.");
-  const subscription = await registration.pushManager.getSubscription() ?? await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) });
-  const response = await fetch("/api/notifications", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ personId, subscription: subscription.toJSON(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) });
-  if (!response.ok) throw new Error("Could not save this device's reminders.");
+  const applicationServerKey = keyBytes(publicKey);
+  let subscription = await registration.pushManager.getSubscription();
+  const existingKey = subscription?.options.applicationServerKey;
+  const existingBytes = existingKey ? new Uint8Array(existingKey) : undefined;
+  if (existingBytes && (existingBytes.length !== applicationServerKey.length || !applicationServerKey.every((byte, index) => existingBytes[index] === byte))) {
+    await subscription?.unsubscribe();
+    subscription = null;
+  }
+  subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+  return saveSubscription(personId, subscription);
 }
 
 export function NotificationOnboarding({ personId, personName }: { personId: number | null; personName: string }) {
@@ -66,27 +84,50 @@ export function NotificationOnboarding({ personId, personName }: { personId: num
 export default function NotificationSettings({ personId, personName }: { personId: number | null; personName: string }) {
   const [supported, setSupported] = useState(false);
   const [enabled, setEnabled] = useState(false);
-  const [configured, setConfigured] = useState(false);
+  const [configured, setConfigured] = useState<boolean | null>(null);
   const [badgeEnabled, setBadgeEnabled] = useState(false);
+  const [delivery, setDelivery] = useState<DeliveryStatus>({});
+  const [permission, setPermission] = useState<NotificationPermission>("default");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
   useEffect(() => {
     const available = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
     if (!available) return;
-    fetch("/api/notifications").then((response) => response.json() as Promise<{ publicKey: string | null }>).then((result) => setConfigured(!!result.publicKey)).catch(() => {});
-    navigator.serviceWorker.ready.then(async (registration) => {
-      setSupported(true);
-      setBadgeEnabled(Notification.permission === "granted");
-      const subscription = await registration.pushManager.getSubscription();
-      if (!subscription || !personId) {
+    const controller = new AbortController();
+    async function check() {
+      try {
+        const response = await fetch("/api/notifications", { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setSupported(true);
         setEnabled(false);
-        return;
+        setMessage("");
+        setDelivery({});
+        const currentPermission = Notification.permission;
+        setPermission(currentPermission);
+        setBadgeEnabled(currentPermission === "granted");
+        if (!response.ok) throw new Error("Could not check this device’s reminders.");
+        const configuration = await response.json() as { publicKey: string | null };
+        if (controller.signal.aborted) return;
+        setConfigured(!!configuration.publicKey);
+        if (!configuration.publicKey || !personId || currentPermission !== "granted") return;
+        const registration = await navigator.serviceWorker.ready;
+        const subscription = await registration.pushManager.getSubscription();
+        if (!subscription || controller.signal.aborted) return;
+        const status = await saveSubscription(personId, subscription, controller.signal);
+        if (controller.signal.aborted) return;
+        setDelivery(status);
+        setEnabled(true);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setSupported(true);
+          setEnabled(false);
+          setMessage(error instanceof Error ? error.message : "Could not check reminders.");
+        }
       }
-      const response = await fetch("/api/notifications", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ personId, subscription: subscription.toJSON(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) });
-      setEnabled(response.ok);
-      if (!response.ok) setMessage("This device needs to reconnect its reminders. Tap Turn on.");
-    }).catch(() => {});
+    }
+    void check();
+    return () => controller.abort();
   }, [personId]);
 
   async function enable() {
@@ -94,7 +135,8 @@ export default function NotificationSettings({ personId, personName }: { personI
     setBusy(true);
     setMessage("");
     try {
-      await subscribeToNotifications(personId);
+      setDelivery(await subscribeToNotifications(personId));
+      setPermission("granted");
       setBadgeEnabled(true);
       setEnabled(true);
       setMessage(`Daily reminders are on for ${personName}.`);
@@ -106,6 +148,7 @@ export default function NotificationSettings({ personId, personName }: { personI
   async function enableBadge() {
     setMessage("");
     const permission = await Notification.requestPermission();
+    setPermission(permission);
     if (permission !== "granted") {
       setMessage("Notifications were not allowed on this device.");
       return;
@@ -127,6 +170,7 @@ export default function NotificationSettings({ personId, personName }: { personI
         await subscription.unsubscribe();
       }
       setEnabled(false);
+      setDelivery({});
       setMessage("Reminders are off on this device.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not turn off reminders.");
@@ -141,12 +185,45 @@ export default function NotificationSettings({ personId, personName }: { personI
       const subscription = await registration.pushManager.getSubscription();
       if (!subscription) throw new Error("Turn on reminders before sending a test.");
       const response = await fetch("/api/notifications", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: subscription.endpoint }) });
-      if (!response.ok) throw new Error("The test notification could not be delivered.");
-      setMessage("Test sent. It should arrive in a few seconds.");
+      const result = await response.json() as DeliveryStatus & { error?: string };
+      if (response.status === 410) {
+        await subscription.unsubscribe();
+        setEnabled(false);
+        setDelivery({});
+      }
+      if (!response.ok) throw new Error(result.error ?? "The push service did not accept the test.");
+      setDelivery(result);
+      setMessage("The push service accepted the test. Check this device’s lock screen or Notification Center.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The test notification could not be delivered.");
     } finally { setBusy(false); }
   }
 
-return <section className="manage-card notification-card"><div className="manage-head"><div><h2><Bell size={18} /> Reminders</h2><p>New-turn reminders start around 9 am local time when a chore becomes available and include its deadline. Due-day nudges arrive around 10 am, 2 pm, and 6 pm in your device’s local time. Reminder badges clear when you open the app; trade badges stay until you respond.</p></div><div className="notification-actions">{enabled && <Button size="sm" variant="outline" disabled={busy} onClick={testReminder}>Send test</Button>}{supported && configured && personId ? <Button size="sm" variant={enabled ? "outline" : "default"} disabled={busy} onClick={enabled ? disable : enable}>{enabled ? "Turn off" : "Turn on"}</Button> : supported && !configured && !badgeEnabled && personId ? <Button size="sm" onClick={enableBadge}>Enable badge</Button> : null}</div></div><div className="notification-note">{!supported ? "On iPhone, add this site to your Home Screen and open it from the new icon to turn on reminders." : !configured ? badgeEnabled ? "Icon badge is on while you use the app. Background reminders are being set up." : "Enable your Home Screen badge now. Background reminders are being set up." : !personId ? "Choose your person first." : enabled ? `This device is subscribed for ${personName}.` : "Reminders are optional and specific to this device."}{message && <p role="status">{message}</p>}</div></section>;
+  const scheduled = delivery.lastScheduledAcceptedAt
+    ? `Last scheduled reminder accepted at ${new Date(delivery.lastScheduledAcceptedAt).toLocaleString()}.`
+    : "No scheduled reminder has been recorded for this subscription yet.";
+  let status = "On iPhone or iPad, add this site to your Home Screen and open it from the new icon.";
+  if (supported) {
+    if (permission === "denied") status = "Notifications are blocked on this device. Allow them in your device or browser settings.";
+    else if (configured === null) status = "Checking reminder settings…";
+    else if (!configured) status = badgeEnabled ? "The app badge is enabled. The server is missing its push configuration." : "Push reminders aren’t configured on the server.";
+    else if (!personId) status = "Choose your person first.";
+    else if (enabled) status = `This device is subscribed for ${personName}. ${scheduled}`;
+    else status = "Turn on reminders for this device.";
+  }
+
+  return <section className="manage-card notification-card">
+    <div className="manage-head">
+      <div><h2><Bell size={18} /> Reminders</h2><p>Due-day reminders run around 10 am, 2 pm, and 6 pm in this device’s time zone.</p></div>
+      <div className="notification-actions">
+        {enabled && <Button size="sm" variant="outline" disabled={busy} onClick={testReminder}>Send test</Button>}
+        {supported && configured && personId && permission !== "denied"
+          ? <Button size="sm" variant={enabled ? "outline" : "default"} disabled={busy} onClick={enabled ? disable : enable}>{enabled ? "Turn off" : "Turn on"}</Button>
+          : supported && configured === false && permission !== "denied" && !badgeEnabled && personId
+            ? <Button size="sm" onClick={enableBadge}>Enable badge</Button>
+            : null}
+      </div>
+    </div>
+    <div className="notification-note">{status}{message && <p role="status">{message}</p>}</div>
+  </section>;
 }

@@ -22,3 +22,8 @@ CREATE TABLE IF NOT EXISTS turn_notifications (
   sent_at TEXT,
   PRIMARY KEY (endpoint, assignment_id, person_id, available_date, due_date)
 );
+CREATE TABLE IF NOT EXISTS push_delivery_status (
+  endpoint TEXT PRIMARY KEY REFERENCES subscriptions(endpoint) ON DELETE CASCADE,
+  last_accepted_at TEXT,
+  last_scheduled_accepted_at TEXT
+);
