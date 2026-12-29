@@ -415,3 +415,10 @@ body [data-slot=dialog-content].confirmation-prompt { max-width: 360px; }
 .confirmation-prompt-actions button:last-child { background: var(--ui-blue); border-color: transparent; color: #fff; }
 .confirmation-prompt-actions button.destructive { background: var(--ui-red); }
 @media(max-width:760px) { .glass-dialog>.dialog-body { padding: 24px 22px; } }
+
+.household-ui .today-board h1 { margin: 0; font-size: clamp(1.25rem, 3vw, 1.75rem); }
+.household-ui .today-board .section-line { gap: 0.75rem; }
+.household-ui .today-action { display: grid; justify-items: end; gap: 0.4rem; z-index: 1; }
+.household-ui .today-action .task-due-label { font-size: var(--ui-card-detail-size); text-align: right; }
+.household-ui .chore-card-action { position: relative; z-index: 1; }
+.household-ui .today-missed-link { margin-top: 0.75rem; }

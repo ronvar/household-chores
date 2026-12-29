@@ -41,7 +41,7 @@ export async function POST(request: Request) {
   const { today } = householdCalendar();
   const assignments = await env.DB.prepare("SELECT id, person_id, due_date FROM assignments WHERE completed_at IS NULL AND superseded_by_assignment_id IS NULL AND discarded_at IS NULL AND due_date >= ? ORDER BY id").bind(today).all<{ id: number; person_id: number; due_date: string }>();
   await fetch(`${env.REMINDER_WORKER_URL}/snapshot`, { method: "POST", headers: { Authorization: `Bearer ${env.REMINDER_WORKER_SECRET}`, "Content-Type": "application/json" }, body: JSON.stringify({ assignments: assignments.results.map((assignment) => ({ id: assignment.id, personId: assignment.person_id, dueDate: assignment.due_date })) }) }).catch(console.error);
-  return Response.json({ ok: true });
+  return Response.json(await upstream.json());
 }
 
 export async function DELETE(request: Request) {
@@ -61,6 +61,10 @@ export async function PUT(request: Request) {
   const endpoint = String(body.endpoint ?? "");
   if (!validEndpoint(endpoint)) return Response.json({ error: "Invalid endpoint." }, { status: 400 });
   const upstream = await fetch(`${env.REMINDER_WORKER_URL}/test`, { method: "POST", headers: { Authorization: `Bearer ${env.REMINDER_WORKER_SECRET}`, "Content-Type": "application/json" }, body: JSON.stringify({ endpoint }) });
-  if (!upstream.ok) return Response.json({ error: "Test delivery failed." }, { status: 502 });
-  return Response.json({ ok: true });
+  if (!upstream.ok) {
+    const result = await upstream.json().catch(() => null) as { status?: number } | null;
+    if (upstream.status === 404 || result?.status === 404 || result?.status === 410) return Response.json({ error: "This subscription expired. Reconnect reminders and try again." }, { status: 410 });
+    return Response.json({ error: "Test delivery failed." }, { status: 502 });
+  }
+  return Response.json(await upstream.json());
 }

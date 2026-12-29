@@ -78,6 +78,13 @@
       "when": 1795923436740,
       "tag": "0010_reset_week",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798523136131,
+      "tag": "0011_chore-recovery",
+      "breakpoints": true
     }
   ]
 }

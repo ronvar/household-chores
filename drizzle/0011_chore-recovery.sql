@@ -1,0 +1,4 @@
+DROP INDEX `idx_assignments_chore_date`;--> statement-breakpoint
+ALTER TABLE `assignments` ADD `recovery_of_assignment_id` integer;--> statement-breakpoint
+CREATE UNIQUE INDEX `idx_assignments_recovery` ON `assignments` (`recovery_of_assignment_id`) WHERE "assignments"."recovery_of_assignment_id" IS NOT NULL AND "assignments"."discarded_at" IS NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX `idx_assignments_chore_date` ON `assignments` (`chore_id`,`scheduled_date`) WHERE "assignments"."superseded_by_assignment_id" IS NULL AND "assignments"."discarded_at" IS NULL AND "assignments"."recovery_of_assignment_id" IS NULL;

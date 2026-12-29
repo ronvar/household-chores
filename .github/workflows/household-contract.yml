@@ -1,0 +1,30 @@
+name: Apple API contract
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check:swift
+
+  apple-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS app
+        run: xcodebuild -project apple/HouseholdChores.xcodeproj -scheme HouseholdChores -destination 'generic/platform=macOS' -derivedDataPath /tmp/household-macos CODE_SIGNING_ALLOWED=NO build
+      - name: Build iPhone and iPad app
+        run: xcodebuild -project apple/HouseholdChores.xcodeproj -scheme HouseholdChores -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/household-ios CODE_SIGNING_ALLOWED=NO build

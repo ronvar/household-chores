@@ -12,9 +12,10 @@ interface Env {
 type Subscription = { endpoint: string; person_id: number; p256dh: string; auth: string; timezone: string; last_sent_date: string | null };
 type OpenAssignment = { id: number; personId: number; dueDate: string };
 type ReminderAssignment = { id: number; title_snapshot: string; person_id: number; scheduled_date: string; due_date: string; available_date?: string | null; completed_at: string | null; repeated: boolean };
+type DeliveryStatus = { lastAcceptedAt: string | null; lastScheduledAcceptedAt: string | null };
 type ReminderBoard = { today: string; weekStart: string; assignments: ReminderAssignment[] };
 
-async function deliver(env: Env, subscription: Subscription, body: string, count: number, title = "Household chores", tag = "daily-chores", ttl = 3600) {
+async function deliver(env: Env, subscription: Subscription, body: string, count: number, title = "Household chores", tag = "daily-chores", ttl = 3600, scheduled = false) {
   const origin = new URL(env.HOUSEHOLD_SITE_URL).origin;
   const notification = {
     title,
@@ -30,7 +31,28 @@ async function deliver(env: Env, subscription: Subscription, body: string, count
     JSON.stringify({ web_push: 8030, notification, title, body, count, tag, url: "/" }),
     { vapidDetails: { subject: origin, publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY }, TTL: ttl, urgency: "high" },
   );
-  return fetch(details.endpoint, { method: "POST", headers: details.headers as HeadersInit, body: details.body ? Uint8Array.from(details.body).buffer as ArrayBuffer : undefined });
+  const response = await fetch(details.endpoint, {
+    method: "POST", headers: details.headers as HeadersInit,
+    body: details.body ? Uint8Array.from(details.body).buffer as ArrayBuffer : undefined,
+    signal: AbortSignal.timeout(10000),
+  });
+  if (response.ok) {
+    const acceptedAt = new Date().toISOString();
+    await env.DB.prepare(`
+      INSERT INTO push_delivery_status (endpoint, last_accepted_at, last_scheduled_accepted_at)
+      SELECT endpoint, ?, ? FROM subscriptions WHERE endpoint = ?
+      ON CONFLICT(endpoint) DO UPDATE SET last_accepted_at = excluded.last_accepted_at,
+        last_scheduled_accepted_at = COALESCE(excluded.last_scheduled_accepted_at, push_delivery_status.last_scheduled_accepted_at)
+    `).bind(acceptedAt, scheduled ? acceptedAt : null, subscription.endpoint).run().catch((error) => {
+      console.error("Could not record accepted push", error);
+    });
+  }
+  return response;
+}
+
+async function deliveryStatus(env: Env, endpoint: string): Promise<DeliveryStatus> {
+  return await env.DB.prepare("SELECT last_accepted_at AS lastAcceptedAt, last_scheduled_accepted_at AS lastScheduledAcceptedAt FROM push_delivery_status WHERE endpoint = ?")
+    .bind(endpoint).first<DeliveryStatus>() ?? { lastAcceptedAt: null, lastScheduledAcceptedAt: null };
 }
 
 function localTime(timezone: string, now = new Date()) {
@@ -52,7 +74,7 @@ async function sendTurnNotifications(env: Env, subscription: Subscription, board
   if (!starting.length) return;
   const prior = await env.DB.prepare("SELECT assignment_id, person_id, available_date, due_date, claimed_at, sent_at FROM turn_notifications WHERE endpoint = ? AND available_date = ?").bind(subscription.endpoint, board.today).all<{ assignment_id: number; person_id: number; available_date: string; due_date: string; claimed_at: string; sent_at: string | null }>();
   const claimedAt = now.toISOString();
-  const retryBefore = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
+  const retryBefore = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
   const count = available.filter((assignment) => assignment.person_id === subscription.person_id).length;
   for (const assignment of starting) {
     const previous = prior.results.find((item) => item.assignment_id === assignment.id && item.person_id === assignment.person_id && item.due_date === assignment.due_date);
@@ -64,7 +86,7 @@ async function sendTurnNotifications(env: Env, subscription: Subscription, board
     try {
       const deadline = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "short", day: "numeric" }).format(new Date(`${assignment.due_date}T12:00:00Z`));
       const body = `It’s your turn to do ${assignment.title_snapshot.slice(0, 140)}. You have until ${deadline}.`;
-      const response = await deliver(env, subscription, body, count, "It’s your turn", `chore-turn-${assignment.id}-${assignment.person_id}-${board.today}`, 7200);
+      const response = await deliver(env, subscription, body, count, "It’s your turn", `chore-turn-${assignment.id}-${assignment.person_id}-${board.today}`, 7200, true);
       if (response.status === 404 || response.status === 410) {
         await env.DB.prepare("DELETE FROM subscriptions WHERE endpoint = ?").bind(subscription.endpoint).run();
         return;
@@ -99,7 +121,10 @@ async function sendReminders(env: Env, now = new Date()) {
   try {
     const today = localTime("America/Los_Angeles", now).date;
     const origin = new URL(env.HOUSEHOLD_SITE_URL).origin;
-    const response = await fetch(`${origin}/api/household?today=${today}`, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10000) });
+    const response = await fetch(`${origin}/api/household?view=reminders`, {
+      headers: { Authorization: `Bearer ${env.SYNC_SECRET}` }, cache: "no-store",
+      redirect: "error", signal: AbortSignal.timeout(10000),
+    });
     if (!response.ok) throw new Error(`Household refresh failed: ${response.status}`);
     const result = await response.json() as ReminderBoard;
     const validDate = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -114,22 +139,19 @@ async function sendReminders(env: Env, now = new Date()) {
     try { await sendTurnNotifications(env, subscription, board, available, now); }
     catch (error) { console.error("Turn notifications could not be processed", { personId: subscription.person_id, error }); }
   }
-  const eligible = available.filter((assignment) => assignment.due_date <= board.today);
+  const dueToday = available.filter((assignment) => assignment.due_date === board.today);
   for (const subscription of pending) {
     const { date, hour } = localTime(subscription.timezone, now);
     const slot = `${date}@${hour}`;
-    const assignments = eligible.filter((assignment) => assignment.person_id === subscription.person_id);
+    const assignments = dueToday.filter((assignment) => assignment.person_id === subscription.person_id);
     const due = assignments.length;
     if (!due) continue;
-    const overdue = assignments.filter((assignment) => assignment.due_date < board.today).length;
-    const dueToday = due - overdue;
-    if (!dueToday && hour !== 18) continue;
-    const claimed = await env.DB.prepare("UPDATE subscriptions SET last_sent_date = ? WHERE endpoint = ? AND last_sent_date IS ?").bind(slot, subscription.endpoint, subscription.last_sent_date).run();
+    const claimed = await env.DB.prepare("UPDATE subscriptions SET last_sent_date = ? WHERE endpoint = ? AND last_sent_date IS ? AND person_id = ? AND timezone = ?").bind(slot, subscription.endpoint, subscription.last_sent_date, subscription.person_id, subscription.timezone).run();
     if (!claimed.meta.changes) continue;
     const release = () => env.DB.prepare("UPDATE subscriptions SET last_sent_date = ? WHERE endpoint = ? AND last_sent_date = ?").bind(subscription.last_sent_date, subscription.endpoint, slot).run();
     try {
-      const body = dueToday ? `${dueToday} chore${dueToday === 1 ? " is" : "s are"} due today. Complete your turn before its deadline.${overdue && hour === 18 ? ` You also have ${overdue} overdue chore${overdue === 1 ? "" : "s"}.` : ""}` : `You have ${overdue} overdue chore${overdue === 1 ? "" : "s"} to catch up on.`;
-      const response = await deliver(env, subscription, body, due, "Household chores", `daily-chores-${date}-${hour}`, 7200);
+      const body = due === 1 ? `${assignments[0].title_snapshot} is due today.` : `You have ${due} chores due today.`;
+      const response = await deliver(env, subscription, body, due, "Household chores", `daily-chores-${date}-${hour}`, 7200, true);
       console.log("Daily reminder delivery", { personId: subscription.person_id, date, due, status: response.status });
       if (response.status === 404 || response.status === 410) await env.DB.prepare("DELETE FROM subscriptions WHERE endpoint = ?").bind(subscription.endpoint).run();
       else if (!response.ok) {
@@ -155,9 +177,9 @@ export default {
       const timezone = String(body.timezone ?? "");
       try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); }
       catch { return Response.json({ error: "Invalid time zone." }, { status: 400 }); }
-      await env.DB.prepare("INSERT INTO subscriptions (endpoint, person_id, p256dh, auth, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET person_id = excluded.person_id, p256dh = excluded.p256dh, auth = excluded.auth, timezone = excluded.timezone")
+      await env.DB.prepare("INSERT INTO subscriptions (endpoint, person_id, p256dh, auth, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET person_id = excluded.person_id, p256dh = excluded.p256dh, auth = excluded.auth, timezone = excluded.timezone, last_sent_date = CASE WHEN subscriptions.person_id = excluded.person_id AND subscriptions.timezone = excluded.timezone THEN subscriptions.last_sent_date ELSE NULL END")
         .bind(body.subscription.endpoint, personId, body.subscription.keys.p256dh, body.subscription.keys.auth, timezone, new Date().toISOString()).run();
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, ...await deliveryStatus(env, body.subscription.endpoint) });
     }
     if (pathname === "/subscription" && request.method === "DELETE") {
       const body = await request.json() as { endpoint?: string };
@@ -173,7 +195,7 @@ export default {
       const response = await deliver(env, subscription, "Test reminder: notifications are working on this device.", 0);
       if (response.status === 404 || response.status === 410) await env.DB.prepare("DELETE FROM subscriptions WHERE endpoint = ?").bind(subscription.endpoint).run();
       if (!response.ok) return Response.json({ error: "Push service rejected the notification.", status: response.status }, { status: 502 });
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, ...await deliveryStatus(env, subscription.endpoint) });
     }
     if (pathname === "/notify-person" && request.method === "POST") {
       const body = await request.json() as { personId?: number; title?: string; body?: string; count?: number; tag?: string };
